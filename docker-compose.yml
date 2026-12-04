@@ -1,0 +1,66 @@
+# Home Assistant with OpenID Connect login, against a local identity provider.
+# Run ./setup.sh rather than starting this directly: it creates the files this refers to.
+#
+#   https://ha.localhost     Home Assistant (with the OIDC branches mounted in)
+#   https://auth.localhost   PicoIDP, the identity provider
+#   https://mail.localhost   mailpit, catches the IdP's mails
+
+name: ha-with-oidc
+
+services:
+  traefik:
+    image: traefik:v3.6
+    restart: unless-stopped
+    ports:
+      - "443:443"
+    volumes:
+      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+      - ./certs:/certs:ro
+
+  idp:
+    image: harbor.rand0m.me/public/picoidp:v0.1.1@sha256:5a4da9eee66f8f4f891a8cd6c0805578b6e91205f030fc2a631923af5a53b4b7
+    restart: unless-stopped
+    environment:
+      IDP_BASE_URL: https://auth.localhost
+      IDP_PASSWORD_PEPPER: ${IDP_PASSWORD_PEPPER:?run ./setup.sh}
+      IDP_KEY_ENCRYPTION_KEY: ${IDP_KEY_ENCRYPTION_KEY:?run ./setup.sh}
+      IDP_SMTP_URL: smtp://mailpit:1025?tls=none
+      IDP_MAIL_FROM: noreply@auth.localhost
+      IDP_TRUSTED_PROXIES: 172.16.0.0/12,192.168.0.0/16,10.0.0.0/8
+      IDP_BOOTSTRAP_ADMIN_USERNAME: admin
+      IDP_BOOTSTRAP_ADMIN_EMAIL: admin@example.com
+    volumes:
+      - idp:/data
+    depends_on:
+      - mailpit
+
+  mailpit:
+    image: axllent/mailpit:v1.34.1
+    restart: unless-stopped
+
+  homeassistant:
+    # Pinned: the mounted branch is based on core's dev of 2026-12-04.
+    image: ghcr.io/home-assistant/home-assistant:dev@sha256:05740f7348a598955eb1c06ddd51059e43da7709fc6a5c43cb56d5544f84f228
+    restart: unless-stopped
+    environment:
+      TZ: UTC
+      # Public CAs plus our local one, so HA trusts https://auth.localhost.
+      REQUESTS_CA_BUNDLE: /certs/bundle.pem
+    volumes:
+      - ./ha-config:/config
+      - ./certs:/certs:ro
+      # The image installs HA from /usr/src/homeassistant, so this runs the OIDC branch.
+      - ./src/core/homeassistant:/usr/src/homeassistant/homeassistant:ro
+      # The login page with the external-step change (frontend: development_repo).
+      - ./src/frontend:/frontend:ro
+    # HA talks to the IdP at the same URL as the browser. Inside a container *.localhost would be
+    # the container itself, so point the name at the host, where Traefik listens.
+    extra_hosts:
+      - auth.localhost:host-gateway
+    depends_on:
+      - traefik
+      - idp
+
+volumes:
+  idp:
